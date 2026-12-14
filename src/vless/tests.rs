@@ -108,3 +108,98 @@ async fn response_header_can_follow_upload_and_never_reaches_application() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn vision_flow_accepts_xudp_mux_but_rejects_unframed_udp() -> Result<()> {
+    let user = parse_uuid(UUID)?;
+    for command in [CMD_TCP, CMD_MUX] {
+        let request = VlessRequest {
+            user,
+            command,
+            target: vless_xudp::mux_target(),
+            flow: FLOW_XTLS_RPRX_VISION.to_string(),
+        };
+        validate_flow(&request, FLOW_XTLS_RPRX_VISION)?;
+        assert!(validate_flow(&request, "").is_err());
+    }
+    let mut request = VlessRequest {
+        user,
+        command: CMD_UDP,
+        target: vless_xudp::mux_target(),
+        flow: FLOW_XTLS_RPRX_VISION.to_string(),
+    };
+    assert!(validate_flow(&request, FLOW_XTLS_RPRX_VISION).is_err());
+    request.flow.clear();
+    validate_flow(&request, FLOW_XTLS_RPRX_VISION)?;
+    request.command = CMD_MUX;
+    validate_flow(&request, FLOW_XTLS_RPRX_VISION)?;
+    request.command = CMD_TCP;
+    assert!(validate_flow(&request, FLOW_XTLS_RPRX_VISION).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn vision_and_empty_flow_xudp_relay_multiple_udp_packets() -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for flow in [FLOW_XTLS_RPRX_VISION, ""] {
+            let echo = UdpSocket::bind("127.0.0.1:0").await?;
+            let destination = ProxyTarget::Ip(echo.local_addr()?);
+            let echo_task = tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                for _ in 0..12 {
+                    let (length, peer) = echo.recv_from(&mut buffer).await?;
+                    echo.send_to(&buffer[..length], peer).await?;
+                }
+                Ok::<(), std::io::Error>(())
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let mut client = TcpStream::connect(listener.local_addr()?).await?;
+            let (server, peer) = listener.accept().await?;
+            let core = ProxyCore::from_credentials(UUID, &[]);
+            let server_task = tokio::spawn(handle_vless_stream(
+                Box::new(server),
+                core,
+                FLOW_XTLS_RPRX_VISION.to_string(),
+                peer,
+                Some(Arc::new(VisionControl::default())),
+            ));
+            let user = parse_uuid(UUID)?;
+            write_vless_request(&mut client, &user, CMD_MUX, &vless_xudp::mux_target(), flow)
+                .await?;
+            let (reader, mut writer) = client.into_split();
+            let reader = ResponseStream::new(reader);
+            let mut reader: Box<dyn AsyncRead + Unpin + Send> = if flow.is_empty() {
+                Box::new(reader)
+            } else {
+                Box::new(vless_vision::VisionReader::new(reader, user))
+            };
+            let mut encoder =
+                vless_vision::VisionEncoder::with_control(user, Arc::new(VisionControl::default()));
+            for index in 0..12u8 {
+                let payload = vec![index; 100 + usize::from(index)];
+                let frame =
+                    vless_xudp::encode_client_packet(&destination, &payload, index == 0, &[9; 8])?;
+                let encoded = if flow.is_empty() {
+                    frame
+                } else {
+                    encoder.encode(&frame)?
+                };
+                for fragment in encoded.chunks(7) {
+                    writer.write_all(fragment).await?;
+                }
+                let (source, response) = vless_xudp::read_response_packet(&mut reader)
+                    .await?
+                    .context("missing XUDP response")?;
+                assert_eq!(source, destination);
+                assert_eq!(response, payload);
+            }
+            writer.shutdown().await?;
+            drop(reader);
+            server_task.await??;
+            echo_task.await??;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}

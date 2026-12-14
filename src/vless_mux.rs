@@ -1,6 +1,7 @@
 use crate::core::CoreSession;
 use crate::protocol::{ProxyTarget, resolve_target_addr};
 use crate::socket_protect;
+use crate::vless_vision::{VisionControl, VisionEncoder, VisionReader};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -31,6 +32,23 @@ const MAX_MUX_PAYLOAD: usize = 16 * 1024;
 
 static NEXT_SESSION_GENERATION: AtomicU64 = AtomicU64::new(1);
 type Sessions = Arc<Mutex<HashMap<u16, Arc<SessionEntry>>>>;
+
+struct MuxWriter<W> {
+    inner: W,
+    vision: Option<VisionEncoder>,
+}
+
+impl<W: AsyncWrite + Unpin> MuxWriter<W> {
+    async fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
+        if let Some(encoder) = &mut self.vision {
+            self.inner.write_all(&encoder.encode(frame)?).await?;
+        } else {
+            self.inner.write_all(frame).await?;
+        }
+        self.inner.flush().await?;
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetNetwork {
@@ -88,15 +106,52 @@ pub async fn relay_server<S>(stream: S, session: CoreSession) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut reader, writer) = split(stream);
-    let writer = Arc::new(AsyncMutex::new(writer));
-    let sessions = Arc::new(Mutex::new(HashMap::new()));
+    let (reader, writer) = split(stream);
+    relay_server_parts(reader, writer, session, false, None).await
+}
 
+pub(crate) async fn relay_udp_server<S>(
+    stream: S,
+    session: CoreSession,
+    vision: Option<([u8; 16], Arc<VisionControl>)>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (reader, writer) = split(stream);
+    if let Some((user, control)) = vision {
+        let reader = VisionReader::with_control(reader, user, control.clone());
+        let encoder = VisionEncoder::with_control(user, control);
+        relay_server_parts(reader, writer, session, true, Some(encoder)).await
+    } else {
+        relay_server_parts(reader, writer, session, true, None).await
+    }
+}
+
+async fn relay_server_parts<R, W>(
+    mut reader: R,
+    writer: W,
+    session: CoreSession,
+    udp_only: bool,
+    vision: Option<VisionEncoder>,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let writer = Arc::new(AsyncMutex::new(MuxWriter {
+        inner: writer,
+        vision,
+    }));
+    let sessions = Arc::new(Mutex::new(HashMap::new()));
     let result = tokio::select! {
-        _=session.cancelled()=>Err(anyhow::anyhow!("core session cancelled")),
-        result=relay_frames(&mut reader,writer,sessions.clone(),session.clone())=>result,
+        _ = session.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
+        result = relay_frames(
+            &mut reader, writer.clone(), sessions.clone(), session.clone(), udp_only,
+        ) => result,
     };
     close_all_sessions(sessions).await;
+    let _ = writer.lock().await.inner.shutdown().await;
     result
 }
 
@@ -194,9 +249,10 @@ where
 
 async fn relay_frames<R, W>(
     reader: &mut R,
-    writer: Arc<AsyncMutex<W>>,
+    writer: Arc<AsyncMutex<MuxWriter<W>>>,
     sessions: Sessions,
     session: CoreSession,
+    udp_only: bool,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -206,6 +262,14 @@ where
         let Some(frame) = read_frame(reader).await? else {
             return Ok(());
         };
+        ensure!(
+            !udp_only
+                || frame
+                    .target
+                    .as_ref()
+                    .is_none_or(|target| target.network == TargetNetwork::Udp),
+            "VLESS Vision mux only supports UDP sessions"
+        );
         match frame.status {
             STATUS_NEW => handle_new(frame, writer.clone(), &sessions, session.clone()).await?,
             STATUS_KEEP => handle_keep(frame, writer.clone(), &sessions, session.clone()).await?,
@@ -218,7 +282,7 @@ where
 
 async fn handle_new<W>(
     frame: Frame,
-    writer: Arc<AsyncMutex<W>>,
+    writer: Arc<AsyncMutex<MuxWriter<W>>>,
     sessions: &Sessions,
     session: CoreSession,
 ) -> Result<()>
@@ -274,7 +338,7 @@ where
 
 async fn handle_keep<W>(
     frame: Frame,
-    writer: Arc<AsyncMutex<W>>,
+    writer: Arc<AsyncMutex<MuxWriter<W>>>,
     sessions: &Sessions,
     session: CoreSession,
 ) -> Result<()>
@@ -302,7 +366,7 @@ where
 async fn open_tcp_session<W>(
     session_id: u16,
     destination: ProxyTarget,
-    writer: Arc<AsyncMutex<W>>,
+    writer: Arc<AsyncMutex<MuxWriter<W>>>,
     sessions: Sessions,
     session: CoreSession,
     ready: tokio::sync::oneshot::Receiver<()>,
@@ -343,7 +407,7 @@ where
 async fn open_udp_session<W>(
     session_id: u16,
     destination: ProxyTarget,
-    writer: Arc<AsyncMutex<W>>,
+    writer: Arc<AsyncMutex<MuxWriter<W>>>,
     sessions: Sessions,
     session: CoreSession,
     ready: tokio::sync::oneshot::Receiver<()>,
@@ -427,7 +491,7 @@ async fn send_frame_to_session(
 async fn relay_tcp_to_client<W>(
     session_id: u16,
     mut reader: tokio::io::ReadHalf<TcpStream>,
-    writer: Arc<AsyncMutex<W>>,
+    writer: Arc<AsyncMutex<MuxWriter<W>>>,
     session: CoreSession,
 ) -> Result<()>
 where
@@ -450,7 +514,7 @@ where
 async fn relay_udp_to_client<W>(
     session_id: u16,
     socket: Arc<UdpSocket>,
-    writer: Arc<AsyncMutex<W>>,
+    writer: Arc<AsyncMutex<MuxWriter<W>>>,
     session: CoreSession,
 ) -> Result<()>
 where
@@ -477,7 +541,7 @@ where
 }
 
 async fn write_data_frame<W>(
-    writer: &Arc<AsyncMutex<W>>,
+    writer: &Arc<AsyncMutex<MuxWriter<W>>>,
     session_id: u16,
     target: Option<&FrameTarget>,
     payload: &[u8],
@@ -488,7 +552,7 @@ where
     writer
         .lock()
         .await
-        .write_all(&encode_frame(
+        .write_frame(&encode_frame(
             session_id,
             STATUS_KEEP,
             target,
@@ -500,7 +564,7 @@ where
 }
 
 async fn write_end_frame<W>(
-    writer: &Arc<AsyncMutex<W>>,
+    writer: &Arc<AsyncMutex<MuxWriter<W>>>,
     session_id: u16,
     has_error: bool,
 ) -> Result<()>
@@ -510,7 +574,7 @@ where
     writer
         .lock()
         .await
-        .write_all(&encode_frame(session_id, STATUS_END, None, &[], has_error)?)
+        .write_frame(&encode_frame(session_id, STATUS_END, None, &[], has_error)?)
         .await
         .context("write VLESS mux end frame")
 }

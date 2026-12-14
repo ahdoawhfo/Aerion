@@ -644,7 +644,19 @@ async fn handle_vless_stream(
         }
         CMD_MUX => {
             write_vless_response_header(&mut stream).await?;
-            vless_mux::relay_server(stream, session).await
+            if is_vision_flow(&allowed_flow) {
+                let framing = if is_vision_flow(&request.flow) {
+                    Some((
+                        request.user,
+                        vision.context("missing Vision TLS transport")?,
+                    ))
+                } else {
+                    None
+                };
+                vless_mux::relay_udp_server(stream, session, framing).await
+            } else {
+                vless_mux::relay_server(stream, session).await
+            }
         }
         other => bail!("unsupported VLESS command {other:#x}"),
     }
@@ -1116,8 +1128,8 @@ fn validate_flow(request: &VlessRequest, allowed_flow: &str) -> Result<()> {
         allowed_flow
     );
     ensure!(
-        request.command == CMD_TCP,
-        "VLESS xtls-rprx-vision flow only supports TCP"
+        matches!(request.command, CMD_TCP | CMD_MUX),
+        "VLESS xtls-rprx-vision requires TCP or UDP-over-Mux"
     );
     Ok(())
 }

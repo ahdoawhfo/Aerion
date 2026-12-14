@@ -79,3 +79,98 @@ async fn local_fin_sends_exactly_one_mux_end() -> Result<()> {
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn vision_mux_rejects_tcp_with_and_without_flow() -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        for padded in [false, true] {
+            let target = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let frame = encode_frame(
+                1,
+                STATUS_NEW,
+                Some(&FrameTarget {
+                    network: TargetNetwork::Tcp,
+                    destination: ProxyTarget::Ip(target.local_addr()?),
+                }),
+                b"must not reach TCP target",
+                false,
+            )?;
+            let control = Arc::new(VisionControl::default());
+            let user = [7; 16];
+            let wire = if padded {
+                VisionEncoder::with_control(user, control.clone()).encode(&frame)?
+            } else {
+                frame
+            };
+            let (mut client, server) = tokio::io::duplex(4096);
+            let relay = tokio::spawn(relay_udp_server(
+                server,
+                CoreSession::disabled(),
+                padded.then_some((user, control)),
+            ));
+            client.write_all(&wire).await?;
+            let error = relay
+                .await?
+                .expect_err("Vision mux accepted a TCP destination");
+            assert!(error.to_string().contains("only supports UDP"));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), target.accept())
+                    .await
+                    .is_err()
+            );
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn vision_mux_writer_handles_backpressure_and_padding_end() -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let user = [7; 16];
+        let (writer, reader) = tokio::io::duplex(7);
+        let write_task = tokio::spawn(async move {
+            let mut writer = MuxWriter {
+                inner: writer,
+                vision: Some(VisionEncoder::with_control(
+                    user,
+                    Arc::new(VisionControl::default()),
+                )),
+            };
+            for _ in 0..12 {
+                writer.write_frame(b"XUDP frame").await?;
+            }
+            writer.inner.shutdown().await?;
+            Ok::<(), anyhow::Error>(())
+        });
+        let mut reader = VisionReader::new(reader, user);
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).await?;
+        assert_eq!(output, b"XUDP frame".repeat(12));
+        write_task.await??;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoked_idle_vision_mux_closes_its_transport() -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let core = crate::core::ProxyCore::from_credentials("secret", &[]);
+        let session = core.authenticate("secret").await?;
+        let (mut client, server) = tokio::io::duplex(1024);
+        let relay = tokio::spawn(relay_udp_server(
+            server,
+            session,
+            Some(([7; 16], Arc::new(VisionControl::default()))),
+        ));
+        core.cancel_all_sessions();
+        assert!(relay.await?.is_err());
+        assert_eq!(client.read(&mut [0u8; 1]).await?, 0);
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
